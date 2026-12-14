@@ -29,16 +29,29 @@ jobs:
 
       - name: Pull latest image
         run: |
-          latest_tag="ghcr.io/${{ inputs.image }}/${{ inputs.tag }}"
+          latest_tag="ghcr.io/${{ inputs.image }}:${{ inputs.tag }}"
           echo "latest_tag=$latest_tag" >> "$GITHUB_ENV"
 
-          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io \
-            -u ${{ github.actor }} --password-stdin
-          docker pull "$latest_tag"
-          docker logout ghcr.io
+          # Tolerate missing/invalid credentials so untrusted pull requests and
+          # brand-new registries cannot fail the job here.
+          echo "${{ secrets.GH_TOKEN }}" | docker login ghcr.io \
+            -u ${{ github.actor }} --password-stdin \
+            || echo "ghcr.io login failed, continuing without credentials"
+
+          # Pull the amd64 variant explicitly: the tag is a multi-arch manifest
+          # list and inspect/run below need a local single-platform image.
+          if docker pull --platform linux/amd64 "$latest_tag"; then
+            echo "image_present=true" >> "$GITHUB_ENV"
+          else
+            echo "Could not pull $latest_tag, assuming changes are needed"
+            echo "image_present=false" >> "$GITHUB_ENV"
+          fi
+
+          docker logout ghcr.io || true
 
       - name: Check if git revision has changed
         id: revision
+        if: env.image_present == 'true'
         run: |
           revision="$(docker image inspect --format \
             '{{index .Config.Labels "org.opencontainers.image.revision"}}' \
@@ -54,6 +67,7 @@ jobs:
 
       - name: Check for new updates
         id: updates
+        if: env.image_present == 'true'
         run: |
           packages="$(docker run --rm --entrypoint=/bin/sh "$latest_tag" -c "${{ inputs.update-check }}")"
           echo "$packages"
@@ -68,6 +82,12 @@ jobs:
       - name: Results
         id: result
         run: |
+          if [ "${image_present}" != "true" ]; then
+            echo "Result: image unavailable, changes detected"
+            echo "detected=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
           cat result
           if grep -q "=true" result; then
             echo "Result: changes detected"
@@ -86,28 +106,45 @@ jobs:
         with:
           submodules: true # for shunit2
 
-      - name: Build image
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build image for linux/amd64
         run: |
-          docker build . \
-            --pull=true \
+          docker buildx build . \
+            --pull \
             --file="${{ inputs.containerfile }}" \
-            --tag="${{ inputs.image }}:${{ inputs.tag }}" \
+            --platform linux/amd64 \
+            --tag="${{ inputs.image }}:${{ inputs.tag }}-amd64" \
             --label="org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
             --label="org.opencontainers.image.revision=$GITHUB_SHA" \
-            --label="org.opencontainers.image.created=$(date --rfc-3339=seconds)"
+            --label="org.opencontainers.image.created=$(date --rfc-3339=seconds)" \
+            --load
 
-      - name: Test image
-        run: tests/run "${{ inputs.image }}:${{ inputs.tag }}"
+      - name: Test image for linux/amd64
+        env:
+          CONTAINER_ENGINE: docker
+        run: tests/run "${{ inputs.image }}:${{ inputs.tag }}-amd64"
 
-      - name: Save image
-        run: docker save -o "${{ inputs.tag }}.tar" "${{ inputs.image }}:${{ inputs.tag }}"
+      - name: Build image for linux/arm64
+        run: |
+          docker buildx build . \
+            --pull \
+            --file="${{ inputs.containerfile }}" \
+            --platform linux/arm64 \
+            --tag="${{ inputs.image }}:${{ inputs.tag }}-arm64" \
+            --label="org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label="org.opencontainers.image.revision=$GITHUB_SHA" \
+            --label="org.opencontainers.image.created=$(date --rfc-3339=seconds)" \
+            --load
 
-      - name: Upload image as artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: ${{ inputs.tag }}
-          path: "${{ inputs.tag }}.tar"
-          retention-days: 1
+      - name: Test image for linux/arm64
+        env:
+          CONTAINER_ENGINE: docker
+        run: tests/run "${{ inputs.image }}:${{ inputs.tag }}-arm64"
 
   push:
     runs-on: ubuntu-latest
@@ -116,28 +153,37 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Download image
-        uses: actions/download-artifact@v4
-        with:
-          name: ${{ inputs.tag }}
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
 
-      - name: Load image
-        run: docker load -i "${{ inputs.tag }}.tar"
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
 
-      - name: Push image to GitHub registry
+      - name: Log in to Docker Hub registry
+        if: github.ref == 'refs/heads/master'
         run: |
-          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io \
+          echo "${{ secrets.DOCKER_PASSWORD }}" | docker login \
+            -u "${{ secrets.DOCKER_USERNAME }}" --password-stdin
+
+      - name: Log in to GitHub registry
+        if: github.ref == 'refs/heads/master'
+        run: |
+          echo "${{ secrets.GH_TOKEN }}" | docker login ghcr.io \
             -u ${{ github.actor }} --password-stdin
 
-          github_tag=ghcr.io/${{ inputs.image }}/${{ inputs.tag }}
-          docker tag "${{ inputs.image }}:${{ inputs.tag }}" $github_tag
-          docker push "$github_tag"
-          docker logout ghcr.io
-
-      - name: Push images to Docker Hub registry
+      - name: Build and push multi-arch manifest
+        if: github.ref == 'refs/heads/master'
         run: |
-          echo "${{ secrets.DOCKER_HUB_PASSWORD }}" | docker login \
-            -u ${{ secrets.DOCKER_HUB_USERNAME }} --password-stdin
+          docker buildx build . \
+            --pull \
+            --file="${{ inputs.containerfile }}" \
+            --platform linux/amd64,linux/arm64 \
+            --label="org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label="org.opencontainers.image.revision=$GITHUB_SHA" \
+            --label="org.opencontainers.image.created=$(date --rfc-3339=seconds)" \
+            --tag="${{ inputs.image }}:${{ inputs.tag }}" \
+            --tag="ghcr.io/${{ inputs.image }}:${{ inputs.tag }}" \
+            --push
 
-          docker push "${{ inputs.image }}:${{ inputs.tag }}"
+          docker logout ghcr.io
           docker logout
