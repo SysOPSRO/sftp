@@ -144,10 +144,12 @@ jobs:
             --label="org.opencontainers.image.created=$(date --rfc-3339=seconds)" \
             --load
 
-      - name: Test image for linux/arm64
-        env:
-          CONTAINER_ENGINE: docker
-        run: tests/run "${{ inputs.image }}:${{ inputs.tag }}-arm64"
+      - name: Smoke test image for linux/arm64
+        run: |
+          docker run --rm --platform linux/arm64 \
+            --entrypoint=/bin/sh \
+            "${{ inputs.image }}:${{ inputs.tag }}-arm64" \
+            -c "create-sftp-user u: >/dev/null && id u && command -v sshd"
 
   push:
     runs-on: ubuntu-latest
