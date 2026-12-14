@@ -124,6 +124,9 @@ jobs:
             --label="org.opencontainers.image.created=$(date --rfc-3339=seconds)" \
             --load
 
+      - name: Create Docker network for tests
+        run: docker network inspect private >/dev/null 2>&1 || docker network create private
+
       - name: Test image for linux/amd64
         env:
           CONTAINER_ENGINE: docker
